@@ -1,0 +1,486 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file           : main.c
+  * @brief          : Main program body
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include <stdio.h>
+#include <string.h>
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN PTD */
+
+/* USER CODE END PTD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+SPI_HandleTypeDef hspi3;
+
+UART_HandleTypeDef huart1;
+
+/* USER CODE BEGIN PV */
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+void SystemClock_Config(void);
+static void MX_GPIO_Init(void);
+static void MX_SPI3_Init(void);
+static void MX_USART1_UART_Init(void);
+/* USER CODE BEGIN PFP */
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+
+/* ---- iC-TW39 presence check (SPI3 only) -------------------------------------
+ * Wiring used by this project:  SCK=PC10  MISO=PC11  MOSI=PC12  CS=PA15
+ * Output: text over USART1 (PC4=TX, PC5=RX) at 115200 8N1, and the same results
+ *         in the dbg_* variables below (read over SWD with tools\read_encoder.ps1).
+ *
+ * Protocol (iC-TW39 datasheet Rev B6, "PROGRAMMER's REFERENCE - SPI COMMUNICATION"):
+ *  - SPI mode 0 (CPOL=0, CPHA=0), MSB first, max 20 MHz, NCS active low.
+ *  - Every packet is exactly 64 bits; the response to a command is clocked out
+ *    while the NEXT command is clocked in (overlapped protocol).
+ *  - Packet[63:48] = SPI control word: [15]=anc [14]=clr [13]=reg [12:10]=rm [9:8]=wm
+ *      rm=4 -> position read, wm=0 -> null write, reg=1 -> also return a register
+ *  - Register address is in packet[47:32]; returned register data is in
+ *    response[63:48].
+ *  - CHIP_ID  @0xE000 = 0x001D ; CHIP_REV @0xE002 = 0x1031 (Y2) or 0x2051 (Y3)
+ * -------------------------------------------------------------------------- */
+#define ENC_CS_PORT GPIOA
+#define ENC_CS_PIN  GPIO_PIN_15
+
+#define TW39_REG_CHIP_ID    0xE000u
+#define TW39_REG_CHIP_REV   0xE002u
+#define TW39_CHIP_ID_VALUE  0x001Du
+
+#define TW39_CW_POS_READ    0x1000u   /* rm=4, reg=0, wm=0 (null write) */
+#define TW39_CW_REG_READ    0x3000u   /* rm=4, reg=1, wm=0              */
+
+/* Results mirrored in RAM so they can be read over SWD (no UART needed). */
+volatile uint32_t dbg_count;
+volatile uint32_t dbg_chip_id, dbg_chip_rev;
+volatile uint32_t dbg_raw_id_hi, dbg_raw_id_lo;
+volatile uint32_t dbg_raw_pos_hi, dbg_raw_pos_lo;
+
+#include <stdarg.h>
+static void log_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void log_printf(const char *fmt, ...)
+{
+  char buf[160];
+  va_list ap;
+  va_start(ap, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+  va_end(ap);
+  if (n > 0) HAL_UART_Transmit(&huart1, (uint8_t *)buf, (uint16_t)n, 100);
+}
+
+/* SPI3 as 8-bit master, mode 0, CS (PA15) driven by hand. */
+static void enc_spi_setup(void)
+{
+  HAL_SPI_DeInit(&hspi3);
+  hspi3.Init.DataSize          = SPI_DATASIZE_8BIT;
+  hspi3.Init.CLKPolarity       = SPI_POLARITY_LOW;
+  hspi3.Init.CLKPhase          = SPI_PHASE_1EDGE;
+  hspi3.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;   /* 16 MHz / 8 = 2 MHz */
+  hspi3.Init.NSS               = SPI_NSS_SOFT;
+  hspi3.Init.NSSPMode          = SPI_NSS_PULSE_DISABLE;
+  if (HAL_SPI_Init(&hspi3) != HAL_OK) Error_Handler();
+
+  /* Chip-select: plain output, idles HIGH (NCS is active low). */
+  GPIO_InitTypeDef g = {0};
+  g.Pin   = ENC_CS_PIN;
+  g.Mode  = GPIO_MODE_OUTPUT_PP;
+  g.Pull  = GPIO_NOPULL;
+  g.Speed = GPIO_SPEED_FREQ_HIGH;
+  HAL_GPIO_Init(ENC_CS_PORT, &g);
+  HAL_GPIO_WritePin(ENC_CS_PORT, ENC_CS_PIN, GPIO_PIN_SET);
+}
+
+/* One 64-bit packet. Returns the response to the PREVIOUS command. */
+static uint64_t tw39_xfer_raw(const uint8_t *tx)
+{
+  uint8_t rx[8] = {0};
+
+  HAL_GPIO_WritePin(ENC_CS_PORT, ENC_CS_PIN, GPIO_PIN_RESET);
+  for (volatile int i = 0; i < 20; i++) { __NOP(); }          /* CS setup */
+  HAL_StatusTypeDef st = HAL_SPI_TransmitReceive(&hspi3, (uint8_t *)tx, rx, 8, 20);
+  for (volatile int i = 0; i < 20; i++) { __NOP(); }
+  HAL_GPIO_WritePin(ENC_CS_PORT, ENC_CS_PIN, GPIO_PIN_SET);
+  if (st != HAL_OK) log_printf("SPI error %d\r\n", (int)st);
+
+  uint64_t r = 0;
+  for (int i = 0; i < 8; i++) r = (r << 8) | rx[i];
+  return r;
+}
+
+static uint64_t tw39_xfer(uint16_t ctrl_word, uint16_t reg_addr)
+{
+  uint8_t tx[8] = { (uint8_t)(ctrl_word >> 8), (uint8_t)ctrl_word,
+                    (uint8_t)(reg_addr >> 8),  (uint8_t)reg_addr,
+                    0, 0, 0, 0 };
+  return tw39_xfer_raw(tx);
+}
+
+/* Read a 16-bit register: command, wait, then clock the response out. */
+static uint16_t tw39_read_reg(uint16_t addr, uint64_t *raw)
+{
+  tw39_xfer(TW39_CW_REG_READ, addr);
+  HAL_Delay(1);                                    /* let the chip execute it */
+  uint64_t r = tw39_xfer(TW39_CW_POS_READ, 0);     /* response to the read    */
+  HAL_Delay(1);
+  if (raw) *raw = r;
+  return (uint16_t)(r >> 48);
+}
+
+/* Fast position sampling (every ~20 ms). One packet per sample: with the overlapped
+ * protocol the reply to the previous Position Read arrives while the next is sent.
+ *   Position packet: [63:32]=revolution count RC, [31:6]=angle (26 bit), [5:0]=status */
+volatile uint32_t dbg_pos_count;
+static void enc_pos_update(void)
+{
+  uint64_t p = tw39_xfer(TW39_CW_POS_READ, 0);
+  dbg_raw_pos_hi = (uint32_t)(p >> 32);
+  dbg_raw_pos_lo = (uint32_t)p;
+  dbg_pos_count++;
+}
+
+static void enc_probe(void)
+{
+  static int spi_ready = 0;
+  if (!spi_ready) { enc_spi_setup(); HAL_Delay(15); spi_ready = 1; }  /* chip restart takes up to 10 ms */
+
+  uint64_t raw_id = 0, raw_rev = 0, raw_pos = 0;
+  uint16_t chip_id  = tw39_read_reg(TW39_REG_CHIP_ID,  &raw_id);
+  uint16_t chip_rev = tw39_read_reg(TW39_REG_CHIP_REV, &raw_rev);
+
+  dbg_chip_id = chip_id;  dbg_chip_rev = chip_rev;
+  dbg_raw_id_hi = (uint32_t)(raw_id >> 32);  dbg_raw_id_lo = (uint32_t)raw_id;
+  dbg_count++;
+
+  log_printf("\r\n=== iC-TW39 check ===\r\n");
+  log_printf("CHIP_ID  = 0x%04X (expect 0x%04X)   raw=0x%08lX%08lX\r\n",
+             chip_id, (unsigned)TW39_CHIP_ID_VALUE,
+             (unsigned long)(raw_id >> 32), (unsigned long)raw_id);
+  log_printf("CHIP_REV = 0x%04X (0x1031=Y2, 0x2051=Y3) raw=0x%08lX%08lX\r\n",
+             chip_rev, (unsigned long)(raw_rev >> 32), (unsigned long)raw_rev);
+
+  if (chip_id == TW39_CHIP_ID_VALUE)
+  {
+    log_printf("RESULT: iC-TW39 CONFIRMED\r\n");
+
+    /* Bonus: read the angle so you can see it change when the magnet turns. */
+    tw39_xfer(TW39_CW_POS_READ, 0);
+    HAL_Delay(1);
+    raw_pos = tw39_xfer(TW39_CW_POS_READ, 0);
+    dbg_raw_pos_hi = (uint32_t)(raw_pos >> 32);  dbg_raw_pos_lo = (uint32_t)raw_pos;
+    log_printf("Position: RC=0x%08lX  angle(raw)=0x%07lX  status=0x%02X%s\r\n",
+               (unsigned long)(raw_pos >> 32),
+               (unsigned long)((raw_pos >> 6) & 0x3FFFFFFu),
+               (unsigned)(raw_pos & 0x3Fu),
+               (raw_pos & 0x20u) ? "  (FATAL FAULT flag set)" : "");
+  }
+  else if (raw_id == 0 || raw_id == 0xFFFFFFFFFFFFFFFFull)
+  {
+    log_printf("RESULT: no answer on MISO (all %s). Check 3.3V power, NCS, MISO/MOSI/SCLK wiring.\r\n",
+               raw_id ? "ones" : "zeros");
+  }
+  else
+  {
+    log_printf("RESULT: something answered but CHIP_ID != 0x%04X -> not an iC-TW39 (or wiring/timing issue).\r\n",
+               (unsigned)TW39_CHIP_ID_VALUE);
+  }
+}
+
+/* USER CODE END 0 */
+
+/**
+  * @brief  The application entry point.
+  * @retval int
+  */
+int main(void)
+{
+
+  /* USER CODE BEGIN 1 */
+
+  /* USER CODE END 1 */
+
+  /* MCU Configuration--------------------------------------------------------*/
+
+  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+  HAL_Init();
+
+  /* USER CODE BEGIN Init */
+
+  /* USER CODE END Init */
+
+  /* Configure the system clock */
+  SystemClock_Config();
+
+  /* USER CODE BEGIN SysInit */
+
+  /* USER CODE END SysInit */
+
+  /* Initialize all configured peripherals */
+  MX_GPIO_Init();
+  MX_SPI3_Init();
+  MX_USART1_UART_Init();
+  /* USER CODE BEGIN 2 */
+
+  /* USER CODE END 2 */
+
+  /* Infinite loop */
+  /* USER CODE BEGIN WHILE */
+  while (1)
+  {
+    /* USER CODE END WHILE */
+
+    /* USER CODE BEGIN 3 */
+    static uint32_t t_probe = 0;
+    static int first = 1;
+    if (first || (HAL_GetTick() - t_probe) >= 1000u)   /* ID check + UART text, 1x per second */
+    {
+      enc_probe();
+      t_probe = HAL_GetTick();
+      first = 0;
+    }
+    enc_pos_update();                                    /* angle, ~50x per second */
+    HAL_Delay(20);
+  }
+  /* USER CODE END 3 */
+}
+
+/**
+  * @brief System Clock Configuration
+  * @retval None
+  */
+void SystemClock_Config(void)
+{
+  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
+  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+
+  /** Configure the main internal regulator output voltage
+  */
+  HAL_PWREx_ControlVoltageScaling(PWR_REGULATOR_VOLTAGE_SCALE1);
+
+  /** Initializes the RCC Oscillators according to the specified parameters
+  * in the RCC_OscInitTypeDef structure.
+  */
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
+  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
+  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Initializes the CPU, AHB and APB buses clocks
+  */
+  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
+                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  {
+    Error_Handler();
+  }
+}
+
+/**
+  * @brief SPI3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI3_Init(void)
+{
+
+  /* USER CODE BEGIN SPI3_Init 0 */
+
+  /* USER CODE END SPI3_Init 0 */
+
+  /* USER CODE BEGIN SPI3_Init 1 */
+
+  /* USER CODE END SPI3_Init 1 */
+  /* SPI3 parameter configuration*/
+  hspi3.Instance = SPI3;
+  hspi3.Init.Mode = SPI_MODE_MASTER;
+  hspi3.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi3.Init.DataSize = SPI_DATASIZE_4BIT;
+  hspi3.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi3.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi3.Init.NSS = SPI_NSS_SOFT;
+  hspi3.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi3.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi3.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi3.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi3.Init.CRCPolynomial = 7;
+  hspi3.Init.CRCLength = SPI_CRC_LENGTH_DATASIZE;
+  hspi3.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  if (HAL_SPI_Init(&hspi3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI3_Init 2 */
+
+  /* USER CODE END SPI3_Init 2 */
+
+}
+
+/**
+  * @brief USART1 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_USART1_UART_Init(void)
+{
+
+  /* USER CODE BEGIN USART1_Init 0 */
+
+  /* USER CODE END USART1_Init 0 */
+
+  /* USER CODE BEGIN USART1_Init 1 */
+
+  /* USER CODE END USART1_Init 1 */
+  huart1.Instance = USART1;
+  huart1.Init.BaudRate = 115200;
+  huart1.Init.WordLength = UART_WORDLENGTH_8B;
+  huart1.Init.StopBits = UART_STOPBITS_1;
+  huart1.Init.Parity = UART_PARITY_NONE;
+  huart1.Init.Mode = UART_MODE_TX_RX;
+  huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+  huart1.Init.OverSampling = UART_OVERSAMPLING_16;
+  huart1.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+  huart1.Init.ClockPrescaler = UART_PRESCALER_DIV1;
+  huart1.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+  if (HAL_UART_Init(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetTxFifoThreshold(&huart1, UART_TXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_SetRxFifoThreshold(&huart1, UART_RXFIFO_THRESHOLD_1_8) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_UARTEx_DisableFifoMode(&huart1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN USART1_Init 2 */
+
+  /* USER CODE END USART1_Init 2 */
+
+}
+
+/**
+  * @brief GPIO Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_GPIO_Init(void)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+  /* USER CODE BEGIN MX_GPIO_Init_1 */
+
+  /* USER CODE END MX_GPIO_Init_1 */
+
+  /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+
+  /*Configure GPIO pin Output Level */
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PC3 */
+  GPIO_InitStruct.Pin = GPIO_PIN_3;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
+
+  /*Configure GPIO pins : PA0 PA1 */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : PA15 */
+  GPIO_InitStruct.Pin = GPIO_PIN_15;
+  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+  /* USER CODE BEGIN MX_GPIO_Init_2 */
+
+  /* USER CODE END MX_GPIO_Init_2 */
+}
+
+/* USER CODE BEGIN 4 */
+
+/* USER CODE END 4 */
+
+/**
+  * @brief  This function is executed in case of error occurrence.
+  * @retval None
+  */
+void Error_Handler(void)
+{
+  /* USER CODE BEGIN Error_Handler_Debug */
+  /* User can add his own implementation to report the HAL error return state */
+  __disable_irq();
+  while (1)
+  {
+  }
+  /* USER CODE END Error_Handler_Debug */
+}
+#ifdef USE_FULL_ASSERT
+/**
+  * @brief  Reports the name of the source file and the source line number
+  *         where the assert_param error has occurred.
+  * @param  file: pointer to the source file name
+  * @param  line: assert_param error line source number
+  * @retval None
+  */
+void assert_failed(uint8_t *file, uint32_t line)
+{
+  /* USER CODE BEGIN 6 */
+  /* User can add his own implementation to report the file name and line number,
+     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+  /* USER CODE END 6 */
+}
+#endif /* USE_FULL_ASSERT */

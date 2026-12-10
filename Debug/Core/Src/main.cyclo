@@ -1,0 +1,13 @@
+../Core/Src/main.c:97:13:log_printf	2
+../Core/Src/main.c:108:13:enc_spi_setup	2
+../Core/Src/main.c:130:17:tw39_xfer_raw	5
+../Core/Src/main.c:146:17:tw39_xfer	1
+../Core/Src/main.c:155:17:tw39_read_reg	2
+../Core/Src/main.c:169:13:enc_pos_update	1
+../Core/Src/main.c:177:13:enc_probe	7
+../Core/Src/main.c:230:5:main	3
+../Core/Src/main.c:286:6:SystemClock_Config	3
+../Core/Src/main.c:327:13:MX_SPI3_Init	2
+../Core/Src/main.c:367:13:MX_USART1_UART_Init	5
+../Core/Src/main.c:415:13:MX_GPIO_Init	1
+../Core/Src/main.c:461:6:Error_Handler	1
