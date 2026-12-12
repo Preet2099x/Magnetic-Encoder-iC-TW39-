@@ -7,11 +7,15 @@
 #   ... -Interval 0.5   seconds between reads
 #   ... -ResetRev       clear the per-revolution stats first (do this once the motor is at speed)
 #   ... -Rpm            RPM-only view: one short line per read
+#   ... -CalClock       measure the board's real CPU clock against the PC clock (~2 min)
+#                       and load it into the running firmware (lost on reset/flash)
 param(
     [int]$Count = 0,
     [double]$Interval = 1.0,
     [switch]$ResetRev,
-    [switch]$Rpm
+    [switch]$Rpm,
+    [switch]$CalClock,
+    [int]$CalSeconds = 120
 )
 
 $ide  = 'C:\ST\STM32CubeIDE_2.2.0\STM32CubeIDE\plugins'
@@ -57,6 +61,36 @@ if ($ResetRev -and $sym.ContainsKey('dbg_rev_reset')) {
     Write-Host 'Per-revolution stats cleared.' -ForegroundColor DarkGray
     Start-Sleep -Milliseconds 300
 }
+if ($CalClock) {
+    # The board has no crystal. Read the CPU cycle counter (DWT_CYCCNT) many times while
+    # timing each read with the PC clock, then fit a straight line: slope = real CPU Hz.
+    Write-Host "Measuring the CPU clock for $CalSeconds s, keep the board connected..." -ForegroundColor Yellow
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $t = New-Object System.Collections.Generic.List[double]; $c = New-Object System.Collections.Generic.List[double]
+    $prevV = $null; $wraps = 0
+    while ($sw.Elapsed.TotalSeconds -lt $CalSeconds) {
+        $t0 = $sw.Elapsed.TotalSeconds
+        $o = & $prog -c port=SWD mode=HOTPLUG -r32 0xE0001004 1 2>&1 | Select-String '^0xE0001004'
+        $t1 = $sw.Elapsed.TotalSeconds
+        if (-not $o) { continue }
+        $v = [Convert]::ToUInt32(($o.Line -split ':')[1].Trim(), 16)
+        if ($null -ne $prevV -and $v -lt $prevV) { $wraps++ }
+        $prevV = $v; $t.Add(($t0 + $t1) / 2); $c.Add([double]$v + $wraps * 4294967296.0)
+    }
+    $k = $t.Count; $mt = ($t | Measure-Object -Average).Average; $mc = ($c | Measure-Object -Average).Average
+    $sxy = 0.0; $sxx = 0.0
+    for ($i = 0; $i -lt $k; $i++) { $sxy += ($t[$i] - $mt) * ($c[$i] - $mc); $sxx += ($t[$i] - $mt) * ($t[$i] - $mt) }
+    $hz = $sxy / $sxx
+    $res = 0.0; for ($i = 0; $i -lt $k; $i++) { $r = $c[$i] - ($mc + $hz * ($t[$i] - $mt)); $res += $r * $r }
+    $unc = [math]::Sqrt($res / ($k - 2) / $sxx) / $hz * 1e6
+    $nom = 170e6; $m0 = Get-Words; if ($m0.Count -gt 0 -and $sym.ContainsKey('dbg_sysclk')) { $nom = [double](V $m0 'dbg_sysclk') }
+    $ppm = ($hz / $nom - 1) * 1e6
+    Write-Host ('Real CPU clock = {0:F0} Hz  ({1:+0;-0} ppm vs nominal, +-{2:F0} ppm, {3} reads)' -f $hz, $ppm, $unc, $k) -ForegroundColor Green
+    if ($sym.ContainsKey('dbg_clk_hz')) {
+        & $prog -c port=SWD mode=HOTPLUG -w32 ('0x{0:X8}' -f $sym['dbg_clk_hz']) ('0x{0:X8}' -f [uint32][math]::Round($hz)) 2>&1 | Out-Null
+        Write-Host ('Loaded into the firmware. To make it permanent: #define CLK_CAL_PPM ({0:F0}) in main.c' -f $ppm) -ForegroundColor Green
+    }
+    if ($Count -eq 0 -and -not $Rpm) { exit 0 }
+}
 $n = 0
 $prevCnt = $null
 $prevE = $null
@@ -67,6 +101,19 @@ while ($true) {
     if ($m.Count -eq 0) {
         Write-Host 'Could not read the chip (is the ST-Link connected / board powered / CubeIDE closed?)' -ForegroundColor Red
         $script:lastOut | Select-Object -Last 6 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
+    } elseif ($Rpm -and $sym.ContainsKey('dbg_abz_rpm_avg_x1000')) {
+        $ra = (S32 (V $m 'dbg_abz_rpm_avg_x1000')) / 1000.0; $rl = (S32 (V $m 'dbg_abz_rpm_rev_x1000')) / 1000.0
+        $rv = (S32 (V $m 'dbg_abz_rpm_live_x1000')) / 1000.0
+        $rn = V $m 'dbg_rev_n'; $ex = V $m 'dbg_rev_exact'
+        $ok = ($rn -gt 0 -and $ex -eq $rn)
+        $acc = if ($rn -gt 0) { '{0}/{1} revs exact' -f $ex, $rn } else { 'waiting for Z' }
+        Write-Host ('{0}  ABZ RPM = {1,9:F3} avg16  {2,9:F3} live  {3,9:F3} last rev   {4}' -f (Get-Date -Format 'HH:mm:ss'), $ra, $rv, $rl, $acc) -ForegroundColor $(if ($ok) { 'Green' } elseif ($rn -gt 0) { 'Yellow' } else { 'Gray' })
+        $sa = (S32 (V $m 'dbg_spi_rpm_avg_x1000')) / 1000.0; $sr = (S32 (V $m 'dbg_spi_rpm_x1000')) / 1000.0
+        $sn = (S32 (V $m 'dbg_spi_rpm_min_x1000')) / 1000.0; $sx = (S32 (V $m 'dbg_spi_rpm_max_x1000')) / 1000.0
+        Write-Host ('          SPI RPM = {0,9:F3} avg1s  {1,9:F3} raw1ms   raw {2:F1}..{3:F1}   {4} samples/s  fault={5} outliers={6}' -f $sa, $sr, $sn, $sx, (V $m 'dbg_spi_rate_hz'), (V $m 'dbg_spi_rejected'), (V $m 'dbg_spi_outliers')) -ForegroundColor Cyan
+        if ($ra -gt 0 -and $sa -gt 0) {
+            Write-Host ('          ABZ live - SPI avg = {0:+0.000;-0.000} RPM ({1:+0.000;-0.000}%)   clock {2:F0} Hz' -f ($rv - $sa), (100.0 * ($rv - $sa) / $sa), (V $m 'dbg_clk_hz')) -ForegroundColor DarkGray
+        }
     } elseif ($Rpm -and $sym.ContainsKey('dbg_rev_period_avg')) {
         $clk = V $m 'dbg_sysclk'; $pa = V $m 'dbg_rev_period_avg'; $pl = V $m 'dbg_rev_period'
         $rn  = V $m 'dbg_rev_n';  $ex = V $m 'dbg_rev_exact'
@@ -142,7 +189,7 @@ while ($true) {
             $prev3 = @($cnt3, $angSd)
             if ($sym.ContainsKey('dbg_rev_n')) {
                 $rn = V $m 'dbg_rev_n'; $clk = V $m 'dbg_sysclk'; $per = V $m 'dbg_rev_period'
-                $rpm = if ($per -gt 0 -and $clk -gt 0) { 60.0 * $clk / $per } else { 0 }
+                $rpmLast = if ($per -gt 0 -and $clk -gt 0) { 60.0 * $clk / $per } else { 0 }
                 if ($rn -gt 0) {
                     $ex = V $m 'dbg_rev_exact'; $nr = V $m 'dbg_rev_near'
                     $pct = 100.0 * $ex / $rn
@@ -153,10 +200,16 @@ while ($true) {
                         $rpmAvg = if ($pa -gt 0) { 60.0 * $clk / $pa } else { 0 }
                         $rpmHi  = if ($pmin -gt 0) { 60.0 * $clk / $pmin } else { 0 }
                         $rpmLo  = if ($pmax -gt 0) { 60.0 * $clk / $pmax } else { 0 }
-                        if ($sym.ContainsKey('dbg_spi_rpm_x100')) {
+                        if ($sym.ContainsKey('dbg_abz_rpm_avg_x1000')) {
+                            $rpmAvg = (S32 (V $m 'dbg_abz_rpm_avg_x1000')) / 1000.0; $rpmLast = (S32 (V $m 'dbg_abz_rpm_rev_x1000')) / 1000.0
+                            $ck = [double](V $m 'dbg_clk_hz')
+                            $rpmHi = if ($pmin -gt 0) { 60.0 * $ck / $pmin } else { 0 }; $rpmLo = if ($pmax -gt 0) { 60.0 * $ck / $pmax } else { 0 }
+                            Write-Host ('          SPI RPM  : avg(1 s)={0:F3}  raw(1 ms)={1:F3}  raw min={2:F3}  raw max={3:F3}  {4} samples/s  outliers={5}' -f ((S32 (V $m 'dbg_spi_rpm_avg_x1000')) / 1000.0), ((S32 (V $m 'dbg_spi_rpm_x1000')) / 1000.0), ((S32 (V $m 'dbg_spi_rpm_min_x1000')) / 1000.0), ((S32 (V $m 'dbg_spi_rpm_max_x1000')) / 1000.0), (V $m 'dbg_spi_rate_hz'), (V $m 'dbg_spi_outliers')) -ForegroundColor Cyan
+                            Write-Host ('          ABZ RPM  : live(full turn)={0:F3}' -f ((S32 (V $m 'dbg_abz_rpm_live_x1000')) / 1000.0)) -ForegroundColor Green
+                        } elseif ($sym.ContainsKey('dbg_spi_rpm_x100')) {
                             Write-Host ('          SPI RPM  : avg(16 samples)={3:F2}  raw={0:F2}  raw min={1:F2}  raw max={2:F2}' -f ((S32 (V $m 'dbg_spi_rpm_x100')) / 100.0), ((S32 (V $m 'dbg_spi_rpm_min_x100')) / 100.0), ((S32 (V $m 'dbg_spi_rpm_max_x100')) / 100.0), ((S32 (V $m 'dbg_spi_rpm_avg_x100')) / 100.0)) -ForegroundColor Cyan
                         }
-                        Write-Host ('          RPM      : avg(16 revs)={0:F2}   last rev={1:F2}   range {2:F2} .. {3:F2}   Z ignored={4}  bad SPI frames dropped={5}' -f $rpmAvg, $rpm, $rpmLo, $rpmHi, (V $m 'dbg_z_rejected'), (V $m 'dbg_spi_rejected')) -ForegroundColor Green
+                        Write-Host ('          RPM      : avg(16 revs)={0:F2}   last rev={1:F2}   range {2:F2} .. {3:F2}   Z ignored={4}  bad SPI frames dropped={5}' -f $rpmAvg, $rpmLast, $rpmLo, $rpmHi, (V $m 'dbg_z_rejected'), (V $m 'dbg_spi_rejected')) -ForegroundColor Green
                     }
                 } else {
                     Write-Host ('          REV CHECK: waiting for 2 Z pulses   cpu={0} MHz' -f [int]($clk / 1e6)) -ForegroundColor Gray

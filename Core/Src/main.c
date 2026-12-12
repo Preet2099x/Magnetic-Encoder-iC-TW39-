@@ -274,14 +274,37 @@ static inline uint8_t abz_state(void)
   uint32_t b = (GPIOC->IDR >> 3) & 1u;     /* B = PC3 */
   return (uint8_t)((a << 1) | b);
 }
+/* "Live" speed: time stamp of the last visit to every one of the 4096 count positions.
+ * On each edge, (now - last visit of this same position) is the time of exactly one
+ * revolution ending right now -> a full-turn speed updated on every edge (4096x per turn
+ * instead of once per Z), and still free of edge-spacing (INL) error because it always
+ * spans a whole turn. Only valid after 4096 steps in the same direction. */
+static uint32_t pos_t[ABZ_COUNTS_PER_REV];
+static volatile uint32_t abz_rev1_period;   /* cycles for the last full turn, ending at the last edge */
+static volatile uint32_t abz_last_edge;     /* CYCCNT of the last edge                                */
+static volatile uint32_t abz_run;           /* single steps in a row in the same direction            */
+
 static inline void abz_edge(void)
 {
   static const int8_t t[16] = { 0, +1, -1, 0,   -1, 0, 0, +1,   +1, 0, 0, -1,   0, -1, +1, 0 };
+  uint32_t now = DWT->CYCCNT;
   uint8_t s = abz_state();
   uint8_t ch = s ^ abz_prev;
-  if (ch == 3u)        { dbg_abz_count += 2 * abz_dir; dbg_abz_err++; }   /* both changed */
-  else if (ch != 0u)   { int8_t d = t[(abz_prev << 2) | s]; dbg_abz_count += d; abz_dir = d; }
+  if (ch == 0u) return;
   abz_prev = s;
+  int32_t c = dbg_abz_count;
+  if (ch == 3u) { c += 2 * abz_dir; dbg_abz_err++; abz_run = 0; }   /* both changed */
+  else
+  {
+    int8_t d = t[(s ^ ch) << 2 | s];      /* (s ^ ch) = previous state */
+    if (d != abz_dir) abz_run = 0; else abz_run++;
+    c += d; abz_dir = d;
+    uint32_t *slot = &pos_t[(uint32_t)c & (ABZ_COUNTS_PER_REV - 1u)];
+    abz_rev1_period = now - *slot;
+    *slot = now;
+  }
+  abz_last_edge = now;
+  dbg_abz_count = c;
 }
 /* RPM filter: moving average of the last RPM_AVG_N revolution times. */
 #define RPM_AVG_N 16
@@ -289,7 +312,7 @@ volatile uint32_t dbg_rev_period_avg;  /* averaged CPU cycles per revolution    
 volatile uint32_t dbg_rev_period_min, dbg_rev_period_max;  /* fastest / slowest revolution */
 volatile uint32_t dbg_z_rejected;      /* Z pulses ignored (less than half a turn since last) */
 static uint32_t per_buf[RPM_AVG_N];
-static uint32_t per_sum;
+static uint64_t per_sum;               /* 64-bit: 16 slow revolutions overflow 32 bits */
 static uint8_t  per_idx, per_fill;
 
 static inline void abz_z(void)
@@ -313,7 +336,7 @@ static inline void abz_z(void)
     per_sum += per;
     per_idx = (uint8_t)((per_idx + 1u) % RPM_AVG_N);
     if (per_fill < RPM_AVG_N) per_fill++;
-    dbg_rev_period_avg = per_sum / per_fill;
+    dbg_rev_period_avg = (uint32_t)(per_sum / per_fill);
     if (dbg_rev_n == 0 || per < dbg_rev_period_min) dbg_rev_period_min = per;
     if (dbg_rev_n == 0 || per > dbg_rev_period_max) dbg_rev_period_max = per;
     if (dbg_rev_n == 0) { dbg_rev_min = ad; dbg_rev_max = ad; }
@@ -338,14 +361,42 @@ static void abz_rev_reset_check(void)
     for (int i = 0; i < RPM_AVG_N; i++) per_buf[i] = 0;
     per_sum = 0; per_idx = 0; per_fill = 0;
     z_have = 0;
+    abz_run = 0;
     dbg_rev_reset = 0;
     __enable_irq();
+  }
+}
+
+/* RPM outputs (x1000), computed with the calibrated clock dbg_clk_hz. */
+extern volatile uint32_t dbg_clk_hz;
+volatile int32_t dbg_abz_rpm_avg_x1000;   /* Z method, average of the last 16 revolutions       */
+volatile int32_t dbg_abz_rpm_rev_x1000;   /* Z method, last revolution                           */
+volatile int32_t dbg_abz_rpm_live_x1000;  /* full-turn sliding window, updated on every edge     */
+static void abz_rpm_update(void)
+{
+  __disable_irq();
+  uint64_t sum = per_sum; uint32_t fill = per_fill, last = dbg_rev_period;
+  uint32_t p1 = abz_rev1_period, le = abz_last_edge, run = abz_run;
+  __enable_irq();
+  double clk = (double)dbg_clk_hz;
+  dbg_abz_rpm_avg_x1000 = (fill && sum) ? (int32_t)(60000.0 * clk * fill / (double)sum + 0.5) : 0;
+  dbg_abz_rpm_rev_x1000 = last ? (int32_t)(60000.0 * clk / (double)last + 0.5) : 0;
+  /* Live value is valid after one full turn in one direction, and only while edges keep
+   * coming: if the gap since the last edge is longer than 4 edge periods, the shaft has
+   * slowed / stopped, so report the speed that the gap itself proves (or 0 after 0.5 s). */
+  uint32_t gap = DWT->CYCCNT - le;
+  if (run < ABZ_COUNTS_PER_REV || p1 == 0 || gap > dbg_clk_hz / 2) dbg_abz_rpm_live_x1000 = 0;
+  else
+  {
+    double per = (double)p1;
+    double gap_rev = (double)gap * ABZ_COUNTS_PER_REV;     /* turn time implied by the gap */
+    if (gap_rev > 4.0 * per) per = gap_rev;
+    dbg_abz_rpm_live_x1000 = (int32_t)(60000.0 * clk / per + 0.5);
   }
 }
 static void abz_init(void)
 {
   CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;     /* cycle counter for RPM */
-  DWT->CYCCNT = 0;
   DWT->CTRL  |= DWT_CTRL_CYCCNTENA_Msk;
 
   GPIO_InitTypeDef g = {0};
@@ -370,6 +421,12 @@ void EXTI1_IRQHandler(void) { EXTI->PR1 = EXTI_PR1_PIF1; abz_z(); }
 /* Run the CPU at 170 MHz from the internal 16 MHz HSI (no crystal needed), so the
  * software A/B decoder keeps up with a motor. Falls back to 16 MHz if anything fails. */
 volatile uint32_t dbg_sysclk;
+/* The board has no crystal (checked: HSE and LSE never start), so the clock is the
+ * internal RC oscillator. Its real speed was measured against the PC clock over SWD
+ * (tools\read_encoder.ps1 -CalClock) and is used for every RPM calculation.
+ * CLK_CAL_PPM = measured error of this board's HSI; 0 = trust the nominal clock. */
+#define CLK_CAL_PPM  (-500)
+volatile uint32_t dbg_clk_hz;          /* true CPU clock in Hz (write over SWD to re-calibrate) */
 static void clock_up_170mhz(void)
 {
   RCC_OscInitTypeDef o = {0};
@@ -395,98 +452,147 @@ static void clock_up_170mhz(void)
     (void)HAL_RCC_ClockConfig(&c, FLASH_LATENCY_4);
   }
   dbg_sysclk = HAL_RCC_GetHCLKFreq();
+  dbg_clk_hz = (uint32_t)((double)dbg_sysclk * (1.0 + CLK_CAL_PPM * 1e-6) + 0.5);
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;     /* cycle counter: time stamps + pacing */
+  DWT->CTRL        |= DWT_CTRL_CYCCNTENA_Msk;
 }
 
-/* Fast position sampling (every ~20 ms). One packet per sample: with the overlapped
- * protocol the reply to the previous Position Read arrives while the next is sent.
+/* SPI position sampling, ~1 kHz (paced in the main loop). One packet per sample: with the
+ * overlapped protocol the reply to the previous Position Read arrives while the next is sent.
  *   Position packet: [63:32]=revolution count RC, [31:6]=angle (26 bit), [5:0]=status */
 volatile uint32_t dbg_pos_count;
 volatile uint32_t dbg_travel;
 volatile int32_t  dbg_angle_signed;   /* signed angle movement, 1 unit = 360/2^26 deg */
 volatile uint32_t dbg_spi_rejected;   /* position frames dropped because the fault flag was set */
+volatile uint32_t dbg_spi_outliers;   /* frames dropped because the position jumped impossibly  */
 #define SPI_DROP_FAULT_FRAMES 1       /* 1 = drop fault-flag frames (filter), 0 = keep everything */
-#define SPI_AVG_N 16                  /* filtered SPI RPM spans the last 16 samples (~320 ms) */
-volatile int32_t  dbg_spi_rpm_avg_x100;  /* filtered RPM from SPI, x100                   */
-volatile int32_t  dbg_spi_rpm_x100;   /* raw RPM from the last two SPI samples, x100   */
-volatile int32_t  dbg_spi_rpm_min_x100, dbg_spi_rpm_max_x100;  /* raw min / max since reset */
-volatile uint32_t dbg_spi_rpm_n;      /* raw SPI RPM samples since reset               */
-volatile uint32_t dbg_spi_rpm_reset;  /* write 1 over SWD to clear min / max           */
+#define SPI_PERIOD_US 1000            /* one position sample every 1 ms                          */
+#define SPI_WIN       1024            /* filtered RPM uses the last 1024 samples (~1 s)          */
+#define SPI_OUTLIER   (67108864.0 / 16.0)  /* > 22.5 deg away from where the speed says -> drop  */
+volatile int32_t  dbg_spi_rpm_avg_x1000;  /* filtered RPM from SPI, x1000                         */
+volatile int32_t  dbg_spi_rpm_x1000;      /* raw RPM from the last two SPI samples (1 ms), x1000  */
+volatile int32_t  dbg_spi_rpm_min_x1000, dbg_spi_rpm_max_x1000;  /* raw min / max since reset     */
+volatile uint32_t dbg_spi_rpm_n;          /* raw SPI RPM samples since reset                      */
+volatile uint32_t dbg_spi_rpm_reset;      /* write 1 over SWD to clear the SPI stats              */
+volatile uint32_t dbg_spi_rate_hz;        /* position samples per second actually achieved        */
+
+/* Filter: least-noise slope over a 1 s window. The window is split into an older and a
+ * newer half; speed = (mean position of newer half - mean of older half) / (same for time).
+ * This uses every sample (not just the two end points), so angle noise averages out
+ * ~20x better than end-point differencing. Sums are exact 64-bit integers, updated in O(1). */
+static int64_t  sw_pos[SPI_WIN];
+static uint64_t sw_cyc[SPI_WIN];
+static uint32_t sw_head, sw_fill;
+static int64_t  sw_sp1, sw_sp2;       /* position sums: older / newer half */
+static uint64_t sw_st1, sw_st2;       /* time sums:     older / newer half */
+static double   sw_vel;               /* counts per CPU cycle (used by the outlier check) */
+static int      sw_have_vel;
+static int64_t  sp_last_pos;
+static uint64_t sp_last_cyc;
+static int      sp_have_last;
+static uint32_t sp_out_run;
+
+static void spi_win_clear(void)
+{
+  sw_head = sw_fill = 0; sw_sp1 = sw_sp2 = 0; sw_st1 = sw_st2 = 0; sw_have_vel = 0;
+  sp_have_last = 0; sp_out_run = 0;
+}
+
+/* 32-bit cycle counter -> 64 bit (it wraps every 25 s at 170 MHz). Monotonic calls only. */
+static uint64_t cyc_extend(uint32_t c)
+{
+  static uint32_t last; static uint64_t hi;
+  if (c < last) hi += 1ull << 32;
+  last = c;
+  return hi | c;
+}
+
+static void spi_win_add(int64_t pos, uint64_t cyc)
+{
+  const uint32_t H = SPI_WIN / 2;
+  if (sw_fill < SPI_WIN)
+  {
+    sw_pos[sw_head] = pos; sw_cyc[sw_head] = cyc;
+    sw_head = (sw_head + 1u) % SPI_WIN;
+    if (++sw_fill < SPI_WIN) return;
+    sw_sp1 = sw_sp2 = 0; sw_st1 = sw_st2 = 0;            /* just filled: head is 0 again */
+    for (uint32_t i = 0; i < H; i++)       { sw_sp1 += sw_pos[i]; sw_st1 += sw_cyc[i]; }
+    for (uint32_t i = H; i < SPI_WIN; i++) { sw_sp2 += sw_pos[i]; sw_st2 += sw_cyc[i]; }
+  }
+  else
+  {
+    uint32_t o = sw_head, m = (sw_head + H) % SPI_WIN;   /* oldest, oldest of newer half */
+    sw_sp1 += sw_pos[m] - sw_pos[o];  sw_st1 += sw_cyc[m] - sw_cyc[o];
+    sw_sp2 += pos - sw_pos[m];        sw_st2 += cyc - sw_cyc[m];
+    sw_pos[o] = pos; sw_cyc[o] = cyc;
+    sw_head = (sw_head + 1u) % SPI_WIN;
+  }
+  uint64_t dt = sw_st2 - sw_st1;
+  if (dt)
+  {
+    sw_vel = (double)(sw_sp2 - sw_sp1) / (double)dt;
+    sw_have_vel = 1;
+    double rpm = sw_vel * 60.0 * (double)dbg_clk_hz / 67108864.0;
+    if (rpm < 0) rpm = -rpm;
+    dbg_spi_rpm_avg_x1000 = (int32_t)(rpm * 1000.0 + 0.5);
+  }
+}
+
 static void enc_pos_update(void)
 {
   uint32_t cyc_of_reply = xfer_last_cyc;                     /* when this reply was asked for */
   int      reply_is_pos = (xfer_last_cmd == TW39_CW_POS_READ);
   uint64_t p = tw39_xfer(TW39_CW_POS_READ, 0);
+  if (dbg_spi_rpm_reset)
+  {
+    spi_win_clear(); dbg_spi_rpm_avg_x1000 = 0;
+    dbg_spi_rpm_n = 0; dbg_spi_rejected = 0; dbg_spi_outliers = 0;
+    dbg_spi_rpm_reset = 0;
+  }
+  if (!reply_is_pos) return;                 /* reply to a register read, not a position */
 #if SPI_DROP_FAULT_FRAMES
-  /* SPI filter: drop frames with the chip's fault flag (bit 5) set. */
-  if (p & 0x20u) { dbg_spi_rejected++; return; }
+  if (p & 0x20u) { dbg_spi_rejected++; return; }   /* chip's fault flag (bit 5) set */
 #endif
+  int32_t  rc  = ((int32_t)((uint32_t)(p >> 32) << 8)) >> 8;      /* 24-bit signed turns */
+  int64_t  pos = (int64_t)rc * 67108864LL + (int64_t)((p >> 6) & 0x3FFFFFFu);
+  uint64_t cyc = cyc_extend(cyc_of_reply);
 
-  /* Raw (unfiltered) RPM from SPI alone: full multi-turn position (turn count + angle)
-   * now vs. the previous sample, divided by the time between them. No averaging. */
+  /* Outlier filter: the shaft cannot jump. Compare with where the filtered speed says it
+   * should be; drop up to 2 bad frames in a row, a 3rd means it really moved -> restart. */
+  if (sp_have_last && sw_have_vel)
   {
-    static int64_t  prev_pos; static uint32_t prev_cyc; static int have = 0;
-    int32_t rc  = ((int32_t)((uint32_t)(p >> 32) << 8)) >> 8;      /* 24-bit signed turns */
-    int64_t pos = (int64_t)rc * 67108864LL + (int64_t)((p >> 6) & 0x3FFFFFFu);
-    /* Filter: ring of the last SPI_AVG_N+1 (position, time) samples. Filtered RPM =
-     * (newest - oldest position) / (newest - oldest time), i.e. the average speed over
-     * the whole window -- same idea as the ABZ 16-revolution average. */
-    static int64_t  ring_pos[SPI_AVG_N + 1];
-    static uint32_t ring_cyc[SPI_AVG_N + 1];
-    static uint8_t  ring_head, ring_fill;
-    if (dbg_spi_rpm_reset) { have = 0; ring_fill = 0; dbg_spi_rpm_n = 0; dbg_spi_rpm_reset = 0; }
-    if (!reply_is_pos) ring_fill = 0;
-    else
+    double err = (double)(pos - sp_last_pos) - sw_vel * (double)(cyc - sp_last_cyc);
+    if (err > SPI_OUTLIER || err < -SPI_OUTLIER)
     {
-      ring_pos[ring_head] = pos; ring_cyc[ring_head] = cyc_of_reply;
-      uint8_t newest = ring_head;
-      ring_head = (uint8_t)((ring_head + 1u) % (SPI_AVG_N + 1));
-      if (ring_fill < SPI_AVG_N + 1) ring_fill++;
-      if (ring_fill >= 2)
-      {
-        uint8_t oldest = (ring_fill < SPI_AVG_N + 1) ? 0 : ring_head;
-        if (ring_fill < SPI_AVG_N + 1) oldest = (uint8_t)((newest + SPI_AVG_N + 2 - ring_fill) % (SPI_AVG_N + 1));
-        uint32_t dc = ring_cyc[newest] - ring_cyc[oldest];
-        int64_t  dp = ring_pos[newest] - ring_pos[oldest];
-        if (dc > 0)
-        {
-          double rpm = (double)dp * 60.0 * (double)SystemCoreClock / (67108864.0 * (double)dc);
-          if (rpm < 0) rpm = -rpm;
-          dbg_spi_rpm_avg_x100 = (int32_t)(rpm * 100.0 + 0.5);
-        }
-      }
+      dbg_spi_outliers++;
+      if (++sp_out_run < 3) return;
+      spi_win_clear();
     }
-    if (reply_is_pos)
-    {
-      if (have)
-      {
-        uint32_t dc = cyc_of_reply - prev_cyc;
-        int64_t  dp = pos - prev_pos;
-        if (dc > 0)
-        {
-          double rpm = (double)dp * 60.0 * (double)SystemCoreClock / (67108864.0 * (double)dc);
-          if (rpm < 0) rpm = -rpm;
-          int32_t r100 = (int32_t)(rpm * 100.0 + 0.5);
-          dbg_spi_rpm_x100 = r100;
-          if (dbg_spi_rpm_n == 0 || r100 < dbg_spi_rpm_min_x100) dbg_spi_rpm_min_x100 = r100;
-          if (dbg_spi_rpm_n == 0 || r100 > dbg_spi_rpm_max_x100) dbg_spi_rpm_max_x100 = r100;
-          dbg_spi_rpm_n++;
-        }
-      }
-      prev_pos = pos; prev_cyc = cyc_of_reply; have = 1;
-    }
-    else have = 0;               /* reply to a register read: not a position, restart */
   }
-  /* Total distance travelled (sum of |angle change|, 1 unit = 360/2^26 deg). Used to
-   * compare against ABZ edge counts. */
-  static uint32_t prev_angle; static int have_prev = 0;
-  uint32_t ang = (uint32_t)(p >> 6) & 0x3FFFFFFu;
-  if (have_prev)
+  sp_out_run = 0;
+
+  /* Raw (unfiltered) RPM: this sample vs. the previous one, 1 ms apart. */
+  if (sp_have_last && cyc > sp_last_cyc)
   {
-    int32_t d = ((int32_t)((ang - prev_angle) << 6)) >> 6;   /* signed 26-bit delta */
+    double rpm = (double)(pos - sp_last_pos) * 60.0 * (double)dbg_clk_hz
+               / (67108864.0 * (double)(cyc - sp_last_cyc));
+    if (rpm < 0) rpm = -rpm;
+    int32_t r = (int32_t)(rpm * 1000.0 + 0.5);
+    dbg_spi_rpm_x1000 = r;
+    if (dbg_spi_rpm_n == 0 || r < dbg_spi_rpm_min_x1000) dbg_spi_rpm_min_x1000 = r;
+    if (dbg_spi_rpm_n == 0 || r > dbg_spi_rpm_max_x1000) dbg_spi_rpm_max_x1000 = r;
+    dbg_spi_rpm_n++;
+  }
+  /* Total / signed travel (1 unit = 360/2^26 deg), compared against ABZ counts. */
+  if (sp_have_last)
+  {
+    int64_t d = pos - sp_last_pos;
     dbg_travel += (uint32_t)(d < 0 ? -d : d);
-    dbg_angle_signed += d;
+    dbg_angle_signed += (int32_t)d;
   }
-  prev_angle = ang; have_prev = 1;
+  sp_last_pos = pos; sp_last_cyc = cyc; sp_have_last = 1;
+  spi_win_add(pos, cyc);
+
   dbg_raw_pos_hi = (uint32_t)(p >> 32);
   dbg_raw_pos_lo = (uint32_t)p;
   dbg_pos_count++;
@@ -504,6 +610,12 @@ static void enc_probe(void)
   dbg_chip_id = chip_id;  dbg_chip_rev = chip_rev;
   dbg_raw_id_hi = (uint32_t)(raw_id >> 32);  dbg_raw_id_lo = (uint32_t)raw_id;
   dbg_count++;
+
+  /* UART text only when the result changes: printing blocks for ~25 ms, which would
+   * leave a hole in the 1 kHz position sampling every second. */
+  static uint32_t last_logged = 0xFFFFFFFFu;
+  if (chip_id == last_logged) return;
+  last_logged = chip_id;
 
   log_printf("\r\n=== iC-TW39 check ===\r\n");
   log_printf("CHIP_ID  = 0x%04X (expect 0x%04X)   raw=0x%08lX%08lX\r\n",
@@ -595,11 +707,23 @@ int main(void)
       t_probe = HAL_GetTick();
       first = 0;
     }
-    enc_pos_update();                                    /* angle, ~50x per second */
+    enc_pos_update();                                    /* angle, 1000x per second */
 #if ENABLE_ABZ == 3
     abz_rev_reset_check();
+    abz_rpm_update();
 #endif
-    HAL_Delay(20);
+    /* Pace to one sample every SPI_PERIOD_US (each sample is time-stamped, so small
+     * jitter here does not affect the RPM). Also count the achieved sample rate. */
+    {
+      static uint32_t t_next, t_rate, n_rate, init;
+      uint32_t per = dbg_sysclk / 1000000u * SPI_PERIOD_US;
+      if (!init) { t_next = DWT->CYCCNT; t_rate = HAL_GetTick(); init = 1; }
+      t_next += per;
+      if ((int32_t)(DWT->CYCCNT - t_next) > 0) t_next = DWT->CYCCNT;   /* fell behind: don't burst */
+      while ((int32_t)(DWT->CYCCNT - t_next) < 0) { }
+      n_rate++;
+      if (HAL_GetTick() - t_rate >= 1000u) { dbg_spi_rate_hz = n_rate; n_rate = 0; t_rate += 1000u; }
+    }
   }
   /* USER CODE END 3 */
 }
