@@ -33,12 +33,16 @@ Write-Host "Using firmware symbols from: $elf" -ForegroundColor DarkGray
 $sym = @{}
 & $nm $elf | ForEach-Object { if ($_ -match '^([0-9a-f]{8}) [BbDd] (dbg_\w+)$') { $sym[$Matches[2]] = [Convert]::ToUInt32($Matches[1], 16) } }
 if ($sym.Count -eq 0) { Write-Error 'No dbg_* symbols found in the ELF'; exit 1 }
-$lo  = [uint32]($sym.Values | Measure-Object -Minimum).Minimum
-$hi  = [uint32](($sym.Values | Measure-Object -Maximum).Maximum + 4)
-$len = [int]($hi - $lo)
+# Group neighbouring variables into short reads (big buffers can sit between them).
+$ranges = @()
+foreach ($a in ($sym.Values | Sort-Object)) {
+    if ($ranges.Count -gt 0 -and ($a - $ranges[-1].End) -le 256) { $ranges[-1].End = [uint32]($a + 4) }
+    else { $ranges += [pscustomobject]@{ Start = [uint32]$a; End = [uint32]($a + 4) } }
+}
 
 function Get-Words {
-    $cli = @('-c','port=SWD','mode=HOTPLUG','-r32',('0x{0:X8}' -f $lo),$len)
+    $cli = @('-c','port=SWD','mode=HOTPLUG')
+    foreach ($r in $ranges) { $cli += @('-r32', ('0x{0:X8}' -f $r.Start), [int]($r.End - $r.Start)) }
     if ($hasAbz) { $cli += @('-r32','0x40000024','4','-r32','0x48000010','4','-r32','0x48000810','4') }
     $out = & $prog @cli 2>&1
     $script:lastOut = $out
@@ -149,6 +153,7 @@ while ($true) {
             $deg = $ang / 67108864.0 * 360.0
             $rc  = [int32]($posHi -band 0xFFFFFF)   # 24-bit revolution counter, signed
             if ($rc -ge 0x800000) { $rc = $rc - 0x1000000 }
+            if ($sym.ContainsKey('dbg_turns')) { $rc = S32 (V $m 'dbg_turns') }   # counted from the angle (chip's RC is unreliable)
             $st  = $posLo -band 0x3F
             $flags = @()
             if ($st -band 0x20) { $flags += 'FATAL-FAULT' }
@@ -161,7 +166,7 @@ while ($true) {
             $slot = [int][math]::Floor($deg / 10.0) % 36
             $dial = (0..35 | ForEach-Object { if ($_ -eq $slot) { '#' } else { '.' } }) -join ''
             $col2 = if ($st -band 0x20) { 'Red' } else { 'Green' }
-            Write-Host ('          ANGLE = {0,8:F3} deg   [{1}]   turns(RC)={2}   status=0x{3:X2} ({4})   samples={5}' -f $deg, $dial, $rc, $st, ($flags -join ', '), (V $m 'dbg_pos_count')) -ForegroundColor $col2
+            Write-Host ('          ANGLE = {0,8:F3} deg   [{1}]   turns={2}   status=0x{3:X2} ({4})   samples={5}' -f $deg, $dial, $rc, $st, ($flags -join ', '), (V $m 'dbg_pos_count')) -ForegroundColor $col2
         }
         if ($hasAbz) {
         $abzCnt = S32 $m[[uint32]0x40000024]
@@ -226,6 +231,14 @@ while ($true) {
             }
             $prevE = @($e0, $e1, $e3); $prevTravel = $travelDeg
         }
+    }
+    if ($m.Count -gt 0 -and $sym.ContainsKey('dbg_can_tx')) {
+        $psr = [uint32](V $m 'dbg_can_psr'); $tec = [uint32](V $m 'dbg_can_ecr') -band 0xFF
+        $state = if ($psr -band 0x80) { 'BUS OFF (wiring / transceiver problem)' }
+                 elseif (($psr -band 0x18) -eq 0) { 'NOT SENDING: CAN RX pin PB5 is stuck low - check transceiver power and CANH/CANL' }
+                 elseif ($psr -band 0x20) { 'NO RECEIVER answering (no ACK) - check CANH/CANL, GND, bitrate' }
+                 else { 'OK, frames are being acknowledged' }
+        Write-Host ('          CAN2  : sent={0}  skipped={1}  tx errors={2}  [{3}]' -f (V $m 'dbg_can_tx'), (V $m 'dbg_can_drop'), $tec, $state) -ForegroundColor $(if (($psr -band 0xA0) -or (($psr -band 0x18) -eq 0)) { 'Yellow' } else { 'Green' })
     }
     $n++
     if ($Count -gt 0 -and $n -ge $Count) { break }

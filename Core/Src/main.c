@@ -41,6 +41,8 @@
 /* USER CODE END PM */
 
 /* Private variables ---------------------------------------------------------*/
+FDCAN_HandleTypeDef hfdcan2;
+
 SPI_HandleTypeDef hspi3;
 
 UART_HandleTypeDef huart1;
@@ -54,6 +56,7 @@ void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_SPI3_Init(void);
 static void MX_USART1_UART_Init(void);
+static void MX_FDCAN2_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -474,6 +477,7 @@ volatile int32_t  dbg_spi_rpm_x1000;      /* raw RPM from the last two SPI sampl
 volatile int32_t  dbg_spi_rpm_min_x1000, dbg_spi_rpm_max_x1000;  /* raw min / max since reset     */
 volatile uint32_t dbg_spi_rpm_n;          /* raw SPI RPM samples since reset                      */
 volatile uint32_t dbg_spi_rpm_reset;      /* write 1 over SWD to clear the SPI stats              */
+volatile int32_t  dbg_turns;              /* whole turns since power-up, counted from the angle   */
 volatile uint32_t dbg_spi_rate_hz;        /* position samples per second actually achieved        */
 
 /* Filter: least-noise slope over a 1 s window. The window is split into an older and a
@@ -553,15 +557,22 @@ static void enc_pos_update(void)
 #if SPI_DROP_FAULT_FRAMES
   if (p & 0x20u) { dbg_spi_rejected++; return; }   /* chip's fault flag (bit 5) set */
 #endif
-  int32_t  rc  = ((int32_t)((uint32_t)(p >> 32) << 8)) >> 8;      /* 24-bit signed turns */
-  int64_t  pos = (int64_t)rc * 67108864LL + (int64_t)((p >> 6) & 0x3FFFFFFu);
+  /* Turns are counted here from the 26-bit angle. The chip's own turn count (RC, bits
+   * 63:32) is NOT usable: with the shaft spinning it was seen adding ~228 turns, in the
+   * wrong direction, while the shaft made 99 (which broke the SPI RPM). The new position is
+   * the one closest to where the last speed says the shaft should be. */
+  static int pos_started;
+  uint32_t ang = (uint32_t)(p >> 6) & 0x3FFFFFFu;
   uint64_t cyc = cyc_extend(cyc_of_reply);
+  int64_t  expect = sp_last_pos;
+  if (sp_have_last && sw_have_vel) expect += (int64_t)(sw_vel * (double)(cyc - sp_last_cyc));
+  int32_t  err = ((int32_t)((ang - (uint32_t)expect) << 6)) >> 6;  /* -half .. +half turn */
+  int64_t  pos = pos_started ? expect + err : (int64_t)ang;
 
   /* Outlier filter: the shaft cannot jump. Compare with where the filtered speed says it
    * should be; drop up to 2 bad frames in a row, a 3rd means it really moved -> restart. */
   if (sp_have_last && sw_have_vel)
   {
-    double err = (double)(pos - sp_last_pos) - sw_vel * (double)(cyc - sp_last_cyc);
     if (err > SPI_OUTLIER || err < -SPI_OUTLIER)
     {
       dbg_spi_outliers++;
@@ -590,7 +601,8 @@ static void enc_pos_update(void)
     dbg_travel += (uint32_t)(d < 0 ? -d : d);
     dbg_angle_signed += (int32_t)d;
   }
-  sp_last_pos = pos; sp_last_cyc = cyc; sp_have_last = 1;
+  sp_last_pos = pos; sp_last_cyc = cyc; sp_have_last = 1; pos_started = 1;
+  dbg_turns = (int32_t)(pos >> 26);
   spi_win_add(pos, cyc);
 
   dbg_raw_pos_hi = (uint32_t)(p >> 32);
@@ -651,6 +663,63 @@ static void enc_probe(void)
   }
 }
 
+/* ---- CAN output (FDCAN2: PB6 = TX, PB5 = RX), classic CAN, 500 kbit/s -------------
+ * Three 8-byte frames, little-endian, 100 times per second. The receiver is
+ * CANtransceiver/src/main.cpp (Teensy CAN2) - keep the two layouts identical.
+ *   0x100  uint32 angle (26 bit, 360 deg = 2^26)     | int32 turns
+ *   0x101  int32  ABZ RPM x1000 (live, full turn)    | int32 SPI RPM x1000 (1 s average)
+ *   0x102  int32  ABZ count | uint8 SPI status | uint8 flags (bit0 = chip ID ok) | uint16 sequence */
+#define CAN_ID_POSITION  0x100u
+#define CAN_ID_SPEED     0x101u
+#define CAN_ID_STATUS    0x102u
+#define CAN_EVERY_N      10u               /* loop runs at 1 kHz -> 100 Hz */
+volatile uint32_t dbg_can_tx;              /* frames queued for sending                       */
+volatile uint32_t dbg_can_drop;            /* frames skipped because the TX FIFO was full     */
+volatile uint32_t dbg_can_psr;             /* FDCAN protocol status register                  */
+volatile uint32_t dbg_can_ecr;             /* FDCAN error counter register (bits 7:0 = TX)    */
+
+static void can_send(uint32_t id, const void *data)
+{
+  FDCAN_TxHeaderTypeDef h = {0};
+  h.Identifier          = id;
+  h.IdType              = FDCAN_STANDARD_ID;
+  h.TxFrameType         = FDCAN_DATA_FRAME;
+  h.DataLength          = FDCAN_DLC_BYTES_8;
+  h.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
+  h.BitRateSwitch       = FDCAN_BRS_OFF;
+  h.FDFormat            = FDCAN_CLASSIC_CAN;
+  h.TxEventFifoControl  = FDCAN_NO_TX_EVENTS;
+  if (HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan2) == 0 ||
+      HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan2, &h, (uint8_t *)data) != HAL_OK) dbg_can_drop++;
+  else dbg_can_tx++;
+}
+
+static void can_update(void)
+{
+  static uint32_t div;
+  static uint16_t seq;
+  if (++div < CAN_EVERY_N) return;
+  div = 0;
+
+  dbg_can_psr = hfdcan2.Instance->PSR;
+  dbg_can_ecr = hfdcan2.Instance->ECR;
+  if (dbg_can_psr & FDCAN_PSR_BO) CLEAR_BIT(hfdcan2.Instance->CCCR, FDCAN_CCCR_INIT);  /* leave bus-off */
+
+  uint32_t lo = dbg_raw_pos_lo;
+  struct { uint32_t angle; int32_t turns; } pos = { (lo >> 6) & 0x3FFFFFFu, dbg_turns };
+  struct { int32_t abz, spi; } spd = { 0, dbg_spi_rpm_avg_x1000 };
+  struct { int32_t count; uint8_t status, flags; uint16_t seq; } st = { 0, (uint8_t)(lo & 0x3Fu), 0, seq++ };
+#if ENABLE_ABZ == 3
+  spd.abz  = dbg_abz_rpm_live_x1000;
+  st.count = dbg_abz_count;
+#endif
+  if (dbg_chip_id == TW39_CHIP_ID_VALUE) st.flags |= 1u;
+
+  can_send(CAN_ID_POSITION, &pos);
+  can_send(CAN_ID_SPEED,    &spd);
+  can_send(CAN_ID_STATUS,   &st);
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -685,6 +754,7 @@ int main(void)
   MX_GPIO_Init();
   MX_SPI3_Init();
   MX_USART1_UART_Init();
+  MX_FDCAN2_Init();
   /* USER CODE BEGIN 2 */
 #if ENABLE_ABZ
   abz_init();   /* ABZ quadrature counter (TIM2) + Z interrupt */
@@ -712,6 +782,7 @@ int main(void)
     abz_rev_reset_check();
     abz_rpm_update();
 #endif
+    can_update();                                        /* send over CAN2, 100x per second */
     /* Pace to one sample every SPI_PERIOD_US (each sample is time-stamped, so small
      * jitter here does not affect the RPM). Also count the achieved sample rate. */
     {
@@ -766,6 +837,63 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
+}
+
+/**
+  * @brief FDCAN2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_FDCAN2_Init(void)
+{
+
+  /* USER CODE BEGIN FDCAN2_Init 0 */
+
+  /* USER CODE END FDCAN2_Init 0 */
+
+  /* USER CODE BEGIN FDCAN2_Init 1 */
+
+  /* USER CODE END FDCAN2_Init 1 */
+  hfdcan2.Instance = FDCAN2;
+  hfdcan2.Init.ClockDivider = FDCAN_CLOCK_DIV1;
+  hfdcan2.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
+  hfdcan2.Init.Mode = FDCAN_MODE_NORMAL;
+  hfdcan2.Init.AutoRetransmission = DISABLE;
+  hfdcan2.Init.TransmitPause = DISABLE;
+  hfdcan2.Init.ProtocolException = DISABLE;
+  hfdcan2.Init.NominalPrescaler = 16;
+  hfdcan2.Init.NominalSyncJumpWidth = 1;
+  hfdcan2.Init.NominalTimeSeg1 = 1;
+  hfdcan2.Init.NominalTimeSeg2 = 1;
+  hfdcan2.Init.DataPrescaler = 1;
+  hfdcan2.Init.DataSyncJumpWidth = 1;
+  hfdcan2.Init.DataTimeSeg1 = 1;
+  hfdcan2.Init.DataTimeSeg2 = 1;
+  hfdcan2.Init.StdFiltersNbr = 0;
+  hfdcan2.Init.ExtFiltersNbr = 0;
+  hfdcan2.Init.TxFifoQueueMode = FDCAN_TX_FIFO_OPERATION;
+  if (HAL_FDCAN_Init(&hfdcan2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN FDCAN2_Init 2 */
+  /* CubeMX's bit timing assumes a 16 MHz clock, but the firmware runs FDCAN from the
+   * 170 MHz PCLK1. Set 500 kbit/s here (80% sample point), then start the bus. */
+  if (HAL_RCC_GetPCLK1Freq() > 32000000u)
+  {                                        /* 170 MHz / (17 * 20) = 500 kbit/s */
+    hfdcan2.Init.NominalPrescaler = 17; hfdcan2.Init.NominalTimeSeg1 = 15;
+    hfdcan2.Init.NominalTimeSeg2  = 4;  hfdcan2.Init.NominalSyncJumpWidth = 4;
+  }
+  else
+  {                                        /* 16 MHz / (2 * 16) = 500 kbit/s */
+    hfdcan2.Init.NominalPrescaler = 2;  hfdcan2.Init.NominalTimeSeg1 = 12;
+    hfdcan2.Init.NominalTimeSeg2  = 3;  hfdcan2.Init.NominalSyncJumpWidth = 3;
+  }
+  hfdcan2.Init.AutoRetransmission = ENABLE;
+  if (HAL_FDCAN_Init(&hfdcan2) != HAL_OK) Error_Handler();
+  if (HAL_FDCAN_Start(&hfdcan2) != HAL_OK) Error_Handler();
+  /* USER CODE END FDCAN2_Init 2 */
+
 }
 
 /**
@@ -871,6 +999,7 @@ static void MX_GPIO_Init(void)
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
   HAL_GPIO_WritePin(GPIOA, GPIO_PIN_15, GPIO_PIN_RESET);
